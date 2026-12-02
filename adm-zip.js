@@ -721,12 +721,14 @@ module.exports = function (/**String*/ input, /** object */ options) {
                 return false;
             }
 
-            for (var entry in _zip.entries) {
+            for (const entry of _zip.entries) {
                 try {
                     if (entry.isDirectory) {
                         continue;
                     }
-                    var content = _zip.entries[entry].getData(pass);
+                    // was `for...in` + `_zip.entries[entry]` (`entry` was an index key, not
+                    // the entry object), which made test() return false for valid archives
+                    var content = entry.getData(pass);
                     if (!content) {
                         return false;
                     }
