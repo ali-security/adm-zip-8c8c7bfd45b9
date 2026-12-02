@@ -111,6 +111,36 @@ module.exports = function (/**String*/ input, /** object */ options) {
         return pth.relative(local, entry) + lastChar;
     };
 
+    // identity (dev:ino) of the file at `path`, or null when it does not exist or the
+    // filesystem reports no inode numbers. bigint stats keep the id exact: as a Number
+    // a Windows file id can lose precision and make two distinct files look alike
+    const fileId = (path) => {
+        let st = null;
+        try {
+            st = filetools.fs.statSync(path, { bigint: true });
+        } catch (err) {
+            /* does not exist yet */
+        }
+        return st && st.ino ? st.dev + ":" + st.ino : null;
+    };
+
+    // files created by one extraction call (dev:ino). Catches entries that reach the
+    // same file through different spellings the archive check cannot see, e.g. "A"
+    // and "a" on a case-insensitive filesystem or NFC/NFD names on macOS
+    const writtenFiles = () => {
+        const ids = new Set();
+        return {
+            has: (path) => {
+                const id = fileId(path);
+                return id !== null && ids.has(id);
+            },
+            add: (path) => {
+                const id = fileId(path);
+                if (id !== null) ids.add(id);
+            }
+        };
+    };
+
     return {
         /**
          * Extracts the given entry from the archive and returns the content as a Buffer object
@@ -760,6 +790,7 @@ module.exports = function (/**String*/ input, /** object */ options) {
             overwrite = get_Bool(false, overwrite);
             if (!_zip) throw Utils.Errors.NO_ZIP();
 
+            const written = writtenFiles();
             _zip.entries.forEach(function (entry) {
                 var entryName = sanitize(targetPath, canonical(entry.entryName));
                 // reject writing through a pre-existing symlink inside the target
@@ -774,7 +805,21 @@ module.exports = function (/**String*/ input, /** object */ options) {
                 }
                 // The reverse operation for attr depend on method addFile()
                 const fileAttr = keepOriginalPermission ? entry.header.fileAttr : undefined;
-                filetools.writeFileTo(entryName, content, overwrite, fileAttr);
+                let existing = null;
+                try {
+                    existing = filetools.fs.statSync(entryName);
+                } catch (err) {
+                    /* does not exist yet */
+                }
+                if (existing) {
+                    if (existing.isDirectory()) throw Utils.Errors.FILE_IN_THE_WAY(`"${entryName}"`);
+                    // written earlier in this same extraction: two entries, one file
+                    if (written.has(entryName)) throw Utils.Errors.DUPLICATE_ENTRY(`"${entry.entryName}"`);
+                }
+                // false means a file from before this call was kept (overwrite === false)
+                if (filetools.writeFileTo(entryName, content, overwrite, fileAttr)) {
+                    written.add(entryName);
+                }
                 try {
                     filetools.fs.utimesSync(entryName, entry.header.time, entry.header.time);
                 } catch (err) {
@@ -847,6 +892,7 @@ module.exports = function (/**String*/ input, /** object */ options) {
                 }
             }
 
+            const written = writtenFiles();
             fileEntries.reverse().reduce(function (next, entry) {
                 return function (err) {
                     if (err) {
@@ -868,9 +914,15 @@ module.exports = function (/**String*/ input, /** object */ options) {
                             } else {
                                 // The reverse operation for attr depend on method addFile()
                                 const fileAttr = keepOriginalPermission ? entry.header.fileAttr : undefined;
+                                // written earlier in this same extraction: two entries, one file
+                                if (written.has(filePath)) {
+                                    return next(Utils.Errors.DUPLICATE_ENTRY(`"${entry.entryName}"`));
+                                }
                                 filetools.writeFileToAsync(filePath, content, overwrite, fileAttr, function (succ) {
                                     if (!succ) {
                                         next(getError("Unable to write file", filePath));
+                                    } else {
+                                        written.add(filePath);
                                     }
                                     filetools.fs.utimes(filePath, entry.header.time, entry.header.time, function (err_2) {
                                         if (err_2) {
